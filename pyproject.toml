@@ -1,0 +1,24 @@
+[project]
+name = "posttraining"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "datasets>=5.0.0",
+    "numpy>=2.5.1",
+    "python-dotenv>=1.2.2",
+    "pytrio==0.2.9",
+    "swanlab==0.10.4",
+    "torch>=2.9.1",
+    "torchvision>=0.27.1",
+    "tqdm>=4.68.3",
+]
+
+[tool.uv.sources]
+# 本项目本地只做数据与张量处理；训练和采样由远程 PyTRIO 服务执行。
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
