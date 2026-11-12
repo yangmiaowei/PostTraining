@@ -42,24 +42,6 @@ episodes = [
 ]
 
 
-第一版不需要维护独立的 Old Policy Model：
-当前 Policy
-    |
-    | 生成 G 个回答
-    |
-    | 计算生成时的 Log Probability
-    |
-    v
-保存 old_log_probs
-    |
-    | 后续更新当前 Policy
-    |
-    v
-计算 new_log_probs
-只要在参数更新前保存了旧 Log Probability，就可以计算策略比值。
-
-为了让 Demo 的概率计算和采样策略保持一致，第一版建议先使用 temperature=1.0、不使用 Top-p 截断，避免引入采样分布与训练概率不一致的问题。
-
 
 from dataclasses import dataclass
 from typing import Any

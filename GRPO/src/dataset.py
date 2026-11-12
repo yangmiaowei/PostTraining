@@ -1,28 +1,12 @@
-from datasets import Dataset, load_dataset
-
-
-def load_gsm8k_train() -> Dataset:
-    """加载 GSM8K 训练集；首次运行会由 datasets 下载缓存。"""
-    dataset = load_dataset("openai/gsm8k", "main", split="train")
-    if not isinstance(dataset, Dataset):
-        raise TypeError(f"Expected Dataset, got {type(dataset)!r}")
-    return dataset
-
-
-def load_dataset():
-    ...
-
-def get_prompt(example):
-    ...
-
-def get_ground_truth(example):
-    ...
-
-def get_sample(dataset, index):
-    ...
-
-
+import re
 from typing import Any
+
+import datasets
+from datasets import DatasetDict
+
+from config import GRPOConfig
+from transformers import AutoTokenizer
+
 
 QUESTION_SUFFIX = " Provide a numerical answer without units, written inside \\boxed{}."
 FEWSHOT_PREFIX = [
@@ -40,8 +24,7 @@ FEWSHOT_PREFIX = [
 ]
 
 
-def build_prompt(tokenizer: Any, question: str) -> list[int]:
-    """把 few-shot + 当前题目渲染成模型输入 tokens。"""
+def _build_prompt(tokenizer: Any, question: str) -> str:
     messages = [
         *FEWSHOT_PREFIX,
         {"role": "user", "content": question + QUESTION_SUFFIX},
@@ -52,7 +35,37 @@ def build_prompt(tokenizer: Any, question: str) -> list[int]:
         add_generation_prompt=True,
         enable_thinking=False,
     )
-    prompt_tokens = tokenizer.encode(prompt_text, add_special_tokens=False)
-    if not prompt_tokens:
-        raise ValueError("Prompt tokens are empty")
-    return prompt_tokens
+    return prompt_text
+
+
+def get_prompt(tokenizer: Any, example: dict) -> str:
+    return _build_prompt(tokenizer, example["question"].strip())
+
+
+def get_ground_truth(example: dict) -> str:
+    """GSM8K 标准答案位于 `####` 之后，例如 "... #### 1,000" -> "1000"。"""
+    match = re.search(r"####\s*(.+)", example["answer"])
+    if match is None:
+        raise ValueError(f"No GSM8K final answer found: {example['answer']!r}")
+    return match.group(1).replace(",", "").strip()
+
+
+def _to_prompt_and_answer(tokenizer: Any, example: dict) -> dict:
+    return {"prompt": get_prompt(tokenizer, example), "ground_truth": get_ground_truth(example)}
+
+
+def load_dataset(config: GRPOConfig) -> tuple[datasets.Dataset, datasets.Dataset]:
+    """返回 (train_dataset, test_dataset)。train 打乱，test 固定取前 eval_size 条。"""
+    dataset = datasets.load_dataset(config.dataset_name, config.dataset_config)
+    if not isinstance(dataset, DatasetDict):
+        raise TypeError(f"Expected DatasetDict, got {type(dataset)!r}")
+    columns = dataset["train"].column_names
+
+    tokenizer = AutoTokenizer.from_pretrained(config.model_name)
+
+    train = dataset["train"].map(_to_prompt_and_answer, fn_kwargs={"tokenizer": tokenizer}, remove_columns=columns)
+    train = train.shuffle(seed=config.seed)
+
+    test = dataset["test"].map(_to_prompt_and_answer, fn_kwargs={"tokenizer": tokenizer}, remove_columns=columns)
+    test = test.select(range(min(config.eval_size, len(test))))
+    return train, test

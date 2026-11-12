@@ -1,18 +1,50 @@
-MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
+from dataclasses import dataclass, field
 
-DATASET_NAME = "gsm8k"
-DATASET_CONFIG = "main"
 
-GROUP_SIZE = 4
+@dataclass
+class GRPOConfig:
+    # 模型
+    model_name: str = "Qwen/Qwen2.5-1.5B-Instruct"
 
-LEARNING_RATE = 1e-5
-MAX_STEPS = 300
+    # 数据集
+    dataset_name: str = "openai/gsm8k"
+    dataset_config: str = "main"
+    seed: int = 42
 
-EPSILON = 0.2
-BETA = 0.01
+    # Rollout：一条 Prompt 采样 GROUP_SIZE 个回答
+    group_size: int = 4
+    max_new_tokens: int = 256
+    temperature: float = 1.0
+    top_p: float = 1.0
 
-LORA_R = 8
-LORA_ALPHA = 16
-LORA_DROPOUT = 0.05
+    # GRPO
+    epsilon: float = 0.2          # PPO-style ratio clip 范围
+    beta: float = 0.01            # KL 惩罚系数
+    adv_eps: float = 1e-4         # 组内标准化时防止除 0
 
-MAX_NEW_TOKENS = 256
+    # 优化
+    learning_rate: float = 1e-5
+    max_grad_norm: float = 1.0
+    max_steps: int = 300
+    gradient_checkpointing: bool = True
+
+    # LoRA
+    lora_r: int = 8
+    lora_alpha: int = 16
+    # dropout 会让同一参数下两次前向的 log prob 不一致，导致 ratio 偏离 1，所以 RL 中关掉。
+    lora_dropout: float = 0.0
+    lora_target_modules: list[str] = field(
+        default_factory=lambda: [
+            "q_proj", "k_proj", "v_proj", "o_proj",
+            "gate_proj", "up_proj", "down_proj",
+        ]
+    )
+
+    # 评估
+    eval_size: int = 100
+    eval_max_new_tokens: int = 256
+
+    # 输出与日志
+    output_dir: str = "outputs"
+    use_swanlab: bool = False
+    swanlab_project: str = "grpo-minimal-demo"
