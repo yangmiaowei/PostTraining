@@ -1,16 +1,4 @@
-职责：
-1. 接收一道 Prompt。
-2. 采样 G 个 Response。
-3. 保存每个 Response 的 Token IDs。
-4. 计算 Old Log Probability。
-5. 计算 Reference Log Probability。
-6. 返回 Rollout 数据。
 
-
-
-
-
-建议定义一个数据结构：
 @dataclass
 class Episode:
     prompt_ids: list[int]
