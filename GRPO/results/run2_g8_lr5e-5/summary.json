@@ -1,0 +1,55 @@
+{
+  "eval_before": {
+    "accuracy": 0.64,
+    "mean_response_length": 318.58,
+    "num_questions": 100
+  },
+  "eval_after": {
+    "accuracy": 0.72,
+    "mean_response_length": 285.86,
+    "num_questions": 100
+  },
+  "delta_accuracy": 0.07999999999999996,
+  "status_counts": {
+    "both_correct": 57,
+    "broken": 7,
+    "fixed": 15,
+    "both_wrong": 21
+  },
+  "num_steps": 400,
+  "num_updates": 172,
+  "config": {
+    "model_name": "/root/autodl-tmp/models/Qwen2.5-1.5B-Instruct",
+    "dataset_name": "/root/autodl-tmp/PostTraining/GRPO/data/gsm8k",
+    "dataset_config": "main",
+    "seed": 42,
+    "group_size": 8,
+    "max_new_tokens": 512,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "epsilon": 0.2,
+    "beta": 0.01,
+    "adv_eps": 0.0001,
+    "learning_rate": 5e-05,
+    "max_grad_norm": 1.0,
+    "max_steps": 400,
+    "gradient_checkpointing": true,
+    "lora_r": 8,
+    "lora_alpha": 16,
+    "lora_dropout": 0.0,
+    "lora_target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj",
+      "gate_proj",
+      "up_proj",
+      "down_proj"
+    ],
+    "eval_size": 100,
+    "eval_max_new_tokens": 512,
+    "output_dir": "outputs_r2",
+    "use_swanlab": false,
+    "swanlab_project": "grpo-minimal-demo"
+  }
+}
