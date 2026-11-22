@@ -23,7 +23,7 @@ def get_device() -> torch.device:
     return torch.device("cpu")
 
 
-def _get_dtype(device: torch.device) -> torch.dtype:
+def get_dtype(device: torch.device) -> torch.dtype:
     if device.type == "cuda" and torch.cuda.is_bf16_supported():
         return torch.bfloat16
     return torch.float32
@@ -37,7 +37,7 @@ def load_model(config: GRPOConfig) -> tuple[PeftModel, PreTrainedTokenizerBase]:
 
     base_model = AutoModelForCausalLM.from_pretrained(
         config.model_name,
-        dtype=_get_dtype(device),
+        dtype=get_dtype(device),
     ).to(device)
 
     lora_config = LoraConfig(
@@ -82,20 +82,3 @@ def get_reference_log_probs(
         return compute_log_probs(
             model, sequence_ids, attention_mask, prompt_len, requires_grad=False
         )
-
-# class GRPOModel:
-
-#     def __init__(self, model_name):
-#         ...
-
-#     def generate(self, prompt):
-#         ...
-
-#     def get_log_probs(self, prompt_ids, response_ids):
-#         ...
-
-#     def get_ref_log_probs(self, prompt_ids, response_ids):
-#         ...
-
-#     def save(self, path):
-#         ...

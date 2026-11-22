@@ -1,38 +1,25 @@
-这个 demo 的任务是 GSM8K 数学题。流程是：
+# GRPO
 
-1. 从 GSM8K train split 取一批题。
-2. 把每道题渲染成 chat prompt。
-3. 用当前 LoRA 权重保存出一个 sampler。
-4. 对同一道题采样 `group_size` 个回答。
-5. 从回答里抽取最后一个 `\boxed{...}`。
-6. 和 GSM8K 标准答案比较，答对 reward = 1，答错 reward = 0。
-7. 在同一题的 group 内计算 advantage。
-8. 构造 PyTRIO 的 `Datum`。
-9. 用 `importance_sampling` / `ppo` / `cispo` 之一更新模型。
-10. 记录 SwanLab，最后保存 LoRA 权重。
+从零实现 GRPO（Group Relative Policy Optimization），并在 GSM8K 数学题上用单卡训练 Qwen2.5-1.5B-Instruct。
 
-可以先跑一个成本比较低的版本：
+## 目录
 
-```bash
-trio login
+| 目录 / 文件 | 内容 |
+| --- | --- |
+| `src/` | **最小 GRPO 实现**（PyTorch + Transformers + PEFT，单条 Prompt、单 GPU、无通信） |
+| `docs/minimal_grpo_design.md` | `src/` 的设计与使用文档：算法流程、代码结构、实现细节、日志字段、训练诊断、资源估算 |
+| `algorithm/` | GRPO 论文与原理资料 |
+| `references/` | 参考实现：`tiny-grpo`、`grpo_reproduce`、`grpo`（PyTRIO 脚本） |
 
-uv run python experiments/grpo/01-demo-sync.py \
-  --steps 10 \
-  --batch-size 4 \
-  --group-size 8 \
-  --max-tokens 512 \
-  --loss-fn importance_sampling \
-  --swanlab-mode online
-```
-
-如果只是检查脚本是否能走通，可以先关掉 SwanLab：
+## 快速开始
 
 ```bash
-uv run python experiments/grpo/01-demo-sync.py \
-  --steps 1 \
-  --batch-size 2 \
-  --group-size 2 \
-  --max-tokens 64 \
-  --loss-fn importance_sampling \
-  --swanlab-mode disabled
+cd src
+pip install -r requirements.txt
+
+python sanity_check.py      # 本地：正确性检查
+python main.py --debug      # 本地：用 tiny 模型跑通完整流程
+python main.py              # 服务器：正式训练，结果在 outputs/
 ```
+
+详细说明见 [`src/README.md`](src/README.md) 与 [`docs/minimal_grpo_design.md`](docs/minimal_grpo_design.md)。

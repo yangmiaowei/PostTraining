@@ -1,136 +1,111 @@
-
-@dataclass
-class Episode:
-    prompt_ids: list[int]
-    response_ids: list[int]
-
-    old_log_probs: torch.Tensor
-    ref_log_probs: torch.Tensor
-
-    reward: float = 0.0
-    advantage: float = 0.0
-
-
-
-
-核心函数：
-def generate_group(
-    model,
-    prompt,
-    group_size
-) -> list[Episode]:
-    ...
-
-输出：
-episodes = [
-    Episode(...),
-    Episode(...),
-    Episode(...),
-    Episode(...)
-]
-
-
+"""Rollout：用当前 Policy 对同一条 Prompt 采样 G 个 Completion。"""
 
 from dataclasses import dataclass
-from typing import Any
 
-import pytrio as trio
+import torch
+from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
-from reward import grade_answer
+SYSTEM_PROMPT = "Please reason step by step, and put your final answer within \\boxed{}."
 
 
 @dataclass
-class RolloutSample:
-    """一条采样结果，以及构造 importance_sampling 所需的旧策略 logprobs。"""
+class RolloutGroup:
+    """一条 Prompt 的 G 个回答。
 
-    tokens: list[int]
-    logprobs: list[float]
-    text: str
-    reward: float
-    advantage: float
+    sequence_ids    : [G, P + L]  prompt + completion，completion 结束后用 pad 填充
+    attention_mask  : [G, P + L]
+    completion_mask : [G, L]      completion 中的有效 token（含第一个 EOS）为 1
+    """
 
-def run_rollout_group(
-    sampler,
-    prompt,
-    ground_truth,
-    sampling_params,
-    group_size,
-):
-    outputs = sampler.generate(
-        [prompt] * group_size,
-        sampling_params,
+    prompt_len: int
+    sequence_ids: torch.Tensor
+    attention_mask: torch.Tensor
+    completion_mask: torch.Tensor
+    completions: list[str]
+
+    @property
+    def completion_lengths(self) -> list[int]:
+        return self.completion_mask.sum(dim=1).tolist()
+
+
+def build_prompt_ids(tokenizer: PreTrainedTokenizerBase, prompt: str) -> torch.Tensor:
+    """把题目渲染成 chat 格式，返回 [1, P] 的 token ids。"""
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": prompt},
+    ]
+    text = tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    return tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids
+
+
+def _get_eos_token_ids(model: PreTrainedModel, tokenizer: PreTrainedTokenizerBase) -> list[int]:
+    eos = model.generation_config.eos_token_id
+    if eos is None:
+        eos = tokenizer.eos_token_id
+    return eos if isinstance(eos, list) else [eos]
+
+
+def build_completion_mask(completion_ids: torch.Tensor, eos_token_ids: list[int]) -> torch.Tensor:
+    """保留到第一个 EOS（含），其后的 padding 全部置 0。"""
+    eos = torch.tensor(eos_token_ids, device=completion_ids.device)
+    is_eos = torch.isin(completion_ids, eos).long()
+    eos_seen_before = torch.cumsum(is_eos, dim=1) - is_eos
+    return (eos_seen_before == 0).long()
+
+
+@torch.no_grad()
+def generate_group(
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    prompt: str,
+    group_size: int,
+    max_new_tokens: int,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+) -> RolloutGroup:
+    model.eval()
+    device = next(model.parameters()).device
+
+    prompt_ids = build_prompt_ids(tokenizer, prompt).to(device)
+    prompt_len = prompt_ids.shape[1]
+    input_ids = prompt_ids.repeat(group_size, 1)
+
+    eos_token_ids = _get_eos_token_ids(model, tokenizer)
+    # 采样分布必须就是 π_old 本身，否则 importance ratio 不成立。
+    # 因此显式覆盖 Qwen generation_config 里默认的 top_k / repetition_penalty。
+    sequence_ids = model.generate(
+        input_ids=input_ids,
+        attention_mask=torch.ones_like(input_ids),
+        do_sample=True,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=0,
+        repetition_penalty=1.0,
+        max_new_tokens=max_new_tokens,
+        eos_token_id=eos_token_ids,
+        pad_token_id=tokenizer.pad_token_id,
+        use_cache=True,
     )
 
-    samples = []
+    completion_ids = sequence_ids[:, prompt_len:]
+    completion_mask = build_completion_mask(completion_ids, eos_token_ids)
+    sequence_ids[:, prompt_len:] = completion_ids.masked_fill(
+        completion_mask == 0, tokenizer.pad_token_id
+    )
+    attention_mask = torch.cat(
+        [torch.ones_like(input_ids), completion_mask], dim=1
+    )
 
-    for output in outputs[0].outputs:
-        completion = output.text
-        tokens = output.token_ids
-
-        reward = compute_reward(
-            completion,
-            ground_truth,
-        )
-
-        samples.append({
-            "completion": completion,
-            "tokens": tokens,
-            "reward": reward,
-        })
-
-    return samples
-
-def run_rollout_group(
-    sampling_client: Any,
-    tokenizer: Any,
-    prompt_tokens: list[int],
-    ground_truth: str,
-    sampling_params: trio.SamplingParams,
-    group_size: int,
-) -> list[RolloutSample]:
-    """同步采样一个 prompt 的 group_size 个 completion，并计算组内 advantage。"""
-    # 对同一个 prompt 一次采样 group_size 个回答；同步 API 返回 future，所以这里立刻 `.result()` 等待。
-    result = sampling_client.sample(
-        prompt=trio.ModelInput.from_ints(prompt_tokens),
-        num_samples=group_size,
-        sampling_params=sampling_params,
-        return_text=True,
-    ).result()
-
-    # 先把本组内每个回答的 token、旧策略 logprob、文本和 reward 收集起来。
-    # advantage 需要等整组 reward 都算完后，减去组内均值才能得到。
-    rewards: list[float] = []
-    raw_samples: list[tuple[list[int], list[float], str]] = []
-
-    for sequence in result.sequences:
-        # return_text=True 时通常会直接返回文本；如果没有文本，就用 tokenizer 从 token 解码。
-        text = sequence.text
-        if text is None:
-            text = tokenizer.decode(sequence.tokens, skip_special_tokens=True)
-
-        # PyTRIO 采样返回 completion token 的 logprobs；
-        # 后续 importance_sampling loss 需要用这组 logprobs 作为“采样时旧策略”的概率。
-        tokens = list(sequence.tokens)
-        logprobs = [float(value) for value in sequence.logprobs]
-        if len(tokens) != len(logprobs):
-            raise ValueError(
-                f"Generated token/logprob length mismatch: {len(tokens)} != {len(logprobs)}"
-            )
-
-        # reward 只看模型回答里最后一个 \boxed{}，和 GSM8K 标准答案一致则为 1，否则为 0。
-        reward = grade_answer(text, ground_truth)
-        rewards.append(reward)
-        raw_samples.append((tokens, logprobs, text))
-
-    # GRPO 的核心是组内相对优势：同一道题里，比平均 reward 高的回答得到正 advantage。
-    mean_reward = sum(rewards) / len(rewards)
-    return [
-        RolloutSample(
-            tokens=tokens,
-            logprobs=logprobs,
-            text=text,
-            reward=reward,
-            advantage=reward - mean_reward,
-        )
-        for (tokens, logprobs, text), reward in zip(raw_samples, rewards, strict=True)
+    completions = [
+        tokenizer.decode(ids[mask.bool()], skip_special_tokens=True)
+        for ids, mask in zip(completion_ids, completion_mask)
     ]
+    return RolloutGroup(
+        prompt_len=prompt_len,
+        sequence_ids=sequence_ids,
+        attention_mask=attention_mask,
+        completion_mask=completion_mask,
+        completions=completions,
+    )

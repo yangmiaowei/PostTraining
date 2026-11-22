@@ -1,215 +1,169 @@
-for step in range(effective_steps):
+"""程序入口：加载 -> 训练前评估 -> GRPO 训练循环 -> 保存 -> 训练后评估。
 
-    # 1. 获取 Batch
-    batch_rows = pick_batch(...)
+    python main.py --debug                           # 本地用 tiny 模型验证流程能跑通
+    python main.py --debug --model-name Qwen/Qwen2.5-0.5B-Instruct
+    python main.py                                   # 服务器上按 config.py 默认配置完整训练
+"""
 
-    # 2. Rollout
-    all_samples = []
-    for row in batch_rows:
-        samples = run_rollout_group(...)
-        all_samples.extend(samples)
+import argparse
+import json
+import random
+import time
+from collections import Counter
+from dataclasses import asdict
+from pathlib import Path
 
-    # 3. 计算 Advantage
-    advantages = compute_group_advantages(...)
+import torch
 
-    # 4. 构造训练数据
-    datums = build_grpo_datum(...)
+from config import GRPOConfig, debug_config
+from dataset import load_dataset
+from evaluate import compare_samples, evaluate, save_samples
+from model import get_trainable_parameters, load_model
+from trainer import train_step
 
-    # 5. Forward
-    outputs = model(...)
 
-    # 6. Compute Loss
-    loss = compute_grpo_loss(...)
-
-    # 7. Backward
-    loss.backward()
-
-    # 8. Optimizer Step
-    optimizer.step()
-    optimizer.zero_grad()
-
-    # 9. Logging
-    swanlab.log(...)
-
-# 10. Save
-model.save_pretrained(...)
-
-def main(config: GRPOConfig) -> None:
-    np.random.seed(config.seed)
-
-    print("Loading GSM8K dataset...")
-    train_data = load_gsm8k_train()
-    print(f"Loaded {len(train_data)} GSM8K training examples")
-    effective_steps = get_num_steps(train_data, config)
-    run_name = build_run_name(config, effective_steps)
-    print(f"Run / weights name: {run_name}")
-    if config.all_data:
-        print(
-            f"All-data mode: {effective_steps} steps will cover "
-            f"{len(train_data)} examples once"
-        )
-
-    print("Creating PyTRIO clients...")
-    service_client = trio.ServiceClient()
-    training_client = service_client.create_lora_training_client(
-        base_model=config.base_model,
-        rank=config.lora_rank,
+def parse_args() -> GRPOConfig:
+    parser = argparse.ArgumentParser(description="Minimal single-GPU GRPO on GSM8K")
+    parser.add_argument(
+        "--debug", action="store_true", help="使用 config.debug_config() 在本地小规模验证"
     )
-    tokenizer = training_client.get_tokenizer()
+    parser.add_argument("--model-name")
+    parser.add_argument("--max-steps", type=int)
+    parser.add_argument("--group-size", type=int)
+    parser.add_argument("--max-new-tokens", type=int)
+    parser.add_argument("--learning-rate", type=float)
+    parser.add_argument("--beta", type=float)
+    parser.add_argument("--eval-size", type=int)
+    parser.add_argument("--output-dir")
+    parser.add_argument("--use-swanlab", action="store_true", default=None)
+    args = vars(parser.parse_args())
 
-    sampling_params = trio.SamplingParams(
-        max_tokens=config.max_tokens,
-        temperature=config.temperature,
-        top_p=config.top_p,
-        stop=get_stop_sequences(tokenizer),
+    config = debug_config() if args.pop("debug") else GRPOConfig()
+    for key, value in args.items():
+        if value is not None:
+            setattr(config, key, value)
+    return config
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    torch.manual_seed(seed)
+
+
+def init_logger(config: GRPOConfig):
+    if not config.use_swanlab:
+        return None
+    import swanlab
+
+    return swanlab.init(project=config.swanlab_project, config=asdict(config))
+
+
+def main() -> None:
+    # 1. 配置
+    config = parse_args()
+    set_seed(config.seed)
+    output_dir = Path(config.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    logger = init_logger(config)
+
+    # 2. 模型与 Tokenizer（Base + LoRA）
+    model, tokenizer = load_model(config)
+
+    # 3. 数据集
+    train_dataset, test_dataset = load_dataset(config)
+
+    # 4. Optimizer：只优化 LoRA 参数
+    optimizer = torch.optim.AdamW(get_trainable_parameters(model), lr=config.learning_rate)
+
+    # 5. 训练前评估
+    eval_before, samples_before = evaluate(
+        model, tokenizer, test_dataset, config.eval_max_new_tokens
     )
-    adam_params = trio.AdamParams(
-        learning_rate=config.learning_rate,
-        beta1=config.beta1,
-        beta2=config.beta2,
-    )
-    swanlab_run = init_swanlab_run(
-        config=config,
-        effective_steps=effective_steps,
-        dataset_size=len(train_data),
-        run_name=run_name,
-    )
+    save_samples(samples_before, output_dir / "eval_before.jsonl")
+    print(f"[Eval before] {eval_before}")
 
-    try:
-        for step in range(effective_steps):
-            batch_rows = pick_batch(
-                train_data,
-                step,
-                config.batch_size,
-                config.all_data,
-            )
+    # 6. 训练循环：每次只取一条 Prompt
+    num_updates = 0
+    log_path = output_dir / "train_log.jsonl"
+    rollout_path = output_dir / "rollouts.jsonl"
+    with log_path.open("w", encoding="utf-8") as log_file, \
+            rollout_path.open("w", encoding="utf-8") as rollout_file:
+        for step, example in enumerate(train_dataset):
+            if step >= config.max_steps:
+                break
 
-            # 采样必须使用当前策略，所以每个 step 先保存临时匿名 LoRA 权重并创建 sampler。
-            sampling_client = training_client.save_weights_and_get_sampling_client()
+            start = time.time()
+            metrics, rollout = train_step(model, tokenizer, optimizer, example, config)
+            metrics["step"] = step
+            metrics["time"] = time.time() - start
+            num_updates += not metrics["skipped"]
+            metrics["num_updates"] = num_updates
 
-            datums: list[trio.Datum] = []
-            prompt_mean_rewards: list[float] = []
-            rollout_lengths: list[int] = []
-            n_degenerate = 0
-
-            for row in tqdm(batch_rows, desc=f"GRPO step {step}", unit="prompt"):
-                prompt_tokens = build_prompt(tokenizer, row["question"])
-                ground_truth = extract_gsm8k_answer(row["answer"])
-                rollout_samples = run_rollout_group(
-                    sampling_client=sampling_client,
-                    tokenizer=tokenizer,
-                    prompt_tokens=prompt_tokens,
-                    ground_truth=ground_truth,
-                    sampling_params=sampling_params,
-                    group_size=config.group_size,
+            log_file.write(json.dumps(metrics) + "\n")
+            log_file.flush()
+            rollout_file.write(json.dumps({"step": step, **rollout}, ensure_ascii=False) + "\n")
+            rollout_file.flush()
+            if logger is not None:
+                logger.log(
+                    {k: v for k, v in metrics.items() if isinstance(v, (int, float))},
+                    step=step,
                 )
 
-                rollout_lengths.extend(len(sample.tokens) for sample in rollout_samples)
-                rewards = [sample.reward for sample in rollout_samples]
-                prompt_mean_reward = sum(rewards) / len(rewards)
-                prompt_mean_rewards.append(prompt_mean_reward)
-
-                # 同一题 group 内 reward 完全一样时，advantage 全为 0，没有训练信号，直接跳过。
-                if all(sample.advantage == 0.0 for sample in rollout_samples):
-                    n_degenerate += 1
-                    continue
-
-                for sample in rollout_samples:
-                    datums.append(build_grpo_datum(prompt_tokens, sample))
-
-            if datums:
-                # importance_sampling / ppo 都使用 PyTRIO 内置 loss，同一套 GRPO datum 可复用。
-                if config.loss_fn in BUILTIN_LOSS_FNS:
-                    fwd_bwd_future = training_client.forward_backward(
-                        datums,
-                        loss_fn=config.loss_fn,
-                    )
-                # CISPO 走本地 custom loss：forward datums 只保留 target_tokens，
-                # rollout 旧 logprobs 和 advantages 通过闭包传给 loss_fn。
-                elif config.loss_fn == "cispo":
-                    custom_datums = [
-                        build_custom_forward_datum(datum) for datum in datums
-                    ]
-                    sampling_logprobs_list = [
-                        get_float_tensor_values(datum, "logprobs") for datum in datums
-                    ]
-                    advantages_list = [
-                        get_float_tensor_values(datum, "advantages") for datum in datums
-                    ]
-                    fwd_bwd_future = training_client.forward_backward_custom(
-                        custom_datums,
-                        make_cispo_loss_fn(
-                            sampling_logprobs_list=sampling_logprobs_list,
-                            advantages_list=advantages_list,
-                            clip_low_threshold=config.cispo_clip_low_threshold,
-                            clip_high_threshold=config.cispo_clip_high_threshold,
-                        ),
-                    )
-                else:
-                    raise ValueError(f"Unsupported loss function: {config.loss_fn}")
-
-                # 同步版 PyTRIO：提交远程前向/反向和优化器更新后，显式 `.result()` 等待完成。
-                optim_future = training_client.optim_step(adam_params)
-                fwd_bwd_result = fwd_bwd_future.result()
-                optim_future.result()
-                loss_metrics = dict(fwd_bwd_result.metrics)
+            if "loss" not in metrics:
+                status = "skip (no signal)"
             else:
-                loss_metrics = {}
-
-            loss_mean = get_numeric_metric(loss_metrics, "loss_mean")
-            train_tokens = count_train_tokens(datums)
-            mean_reward = sum(prompt_mean_rewards) / len(prompt_mean_rewards)
-            avg_gen_len = (
-                sum(rollout_lengths) / len(rollout_lengths)
-                if rollout_lengths
-                else 0.0
-            )
-            # 退化 group 指同一道题的所有回答 reward 都一样，advantage 全为 0，没有相对优劣信号。
-            # 这个比例越高，说明当前 batch 里真正用于 GRPO 学习的题目越少。
-            frac_degenerate = n_degenerate / len(prompt_mean_rewards)
-            if swanlab_run is not None:
-                log_payload = {
-                    "reward": mean_reward,
-                    "frac_degenerate": frac_degenerate,
-                    "rollout/avg_gen_len": avg_gen_len,
-                    "datums": len(datums),
-                    "train_tokens": train_tokens,
-                    **{
-                        key if key.startswith("cispo/") else f"trainer/{key}": value
-                        for key, value in loss_metrics.items()
-                        if key == "loss_mean" or key.startswith("cispo/")
-                    },
-                }
-                if loss_mean is not None:
-                    log_payload["loss"] = loss_mean
-                    log_payload["loss_mean"] = loss_mean
-                swanlab.log(log_payload, step=step)
-
-            loss_mean_text = "n/a" if loss_mean is None else f"{loss_mean:.4f}"
+                status = (
+                    f"loss={metrics['loss']:.4f} kl={metrics['kl']:.2e} "
+                    f"grad_norm={metrics['grad_norm']:.3e} "
+                    f"grad_nonzero={metrics['grad_nonzero_frac']:.2f} "
+                    f"Δθ={metrics['param_update_norm']:.2e}"
+                    + ("" if metrics["grad_finite"] else " NON-FINITE GRAD, step skipped")
+                )
             print(
-                f"Step {step:2d} | reward: {mean_reward:.3f} | "
-                f"degenerate: {frac_degenerate:.0%} | datums: {len(datums)} | "
-                f"train_tokens: {train_tokens} | "
-                f"avg_gen_len: {avg_gen_len:.1f} | "
-                f"loss_mean: {loss_mean_text} | loss_fn: {config.loss_fn}"
+                f"step {step:4d} | r={metrics['rewards']} "
+                f"μ={metrics['reward_mean']:.2f} σ={metrics['reward_std']:.2f} "
+                f"A={metrics['advantages']} | len={metrics['response_length']:.0f} | "
+                f"{status} | updates={num_updates} | {metrics['time']:.1f}s"
             )
 
-        print("Saving final LoRA weights for sampler...")
-        final_weights = training_client.save_weights_for_sampler(
-            name=run_name
-        ).result()
-        print(f"Saved weights name: {run_name}, path: {final_weights.path}")
-    finally:
-        if swanlab_run is not None:
-            swanlab_run.finish()
+    # 7. 保存 LoRA Adapter
+    adapter_dir = output_dir / "lora_adapter"
+    model.save_pretrained(adapter_dir)
+    tokenizer.save_pretrained(adapter_dir)
+    print(f"Saved LoRA adapter to {adapter_dir}")
+
+    # 8. 训练后评估（同一批测试题、同样的生成配置）
+    eval_after, samples_after = evaluate(
+        model, tokenizer, test_dataset, config.eval_max_new_tokens
+    )
+    save_samples(samples_after, output_dir / "eval_after.jsonl")
+    print(f"[Eval after]  {eval_after}")
+
+    comparison = compare_samples(samples_before, samples_after)
+    save_samples(comparison, output_dir / "eval_compare.jsonl")
+    status_counts = Counter(row["status"] for row in comparison)
+
+    summary = {
+        "eval_before": eval_before,
+        "eval_after": eval_after,
+        "delta_accuracy": eval_after["accuracy"] - eval_before["accuracy"],
+        "status_counts": dict(status_counts),
+        "num_steps": min(config.max_steps, len(train_dataset)),
+        "num_updates": num_updates,
+        "config": asdict(config),
+    }
+    (output_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    print(
+        f"Accuracy: {eval_before['accuracy']:.3f} -> {eval_after['accuracy']:.3f} "
+        f"(Δ={summary['delta_accuracy']:+.3f}), effective updates: {num_updates}"
+    )
+    print(
+        f"Per-question: fixed={status_counts['fixed']} broken={status_counts['broken']} "
+        f"both_correct={status_counts['both_correct']} both_wrong={status_counts['both_wrong']}"
+    )
+    if logger is not None:
+        logger.finish()
 
 
 if __name__ == "__main__":
-    cli_config = parse_args()
-    start_main_time = time.time()
-    main(cli_config)
-    end_main_time = time.time()
-    print("#" * 50)
-    print("# all done")
-    print(f"# train cost {end_main_time - start_main_time:.2f}s")
-    print("#" * 50)
+    main()

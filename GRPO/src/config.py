@@ -1,3 +1,5 @@
+"""GRPO Demo 的全部超参数。只放配置，不放任何算法实现。"""
+
 from dataclasses import dataclass, field
 
 
@@ -11,7 +13,7 @@ class GRPOConfig:
     dataset_config: str = "main"
     seed: int = 42
 
-    # Rollout：一条 Prompt 采样 GROUP_SIZE 个回答
+    # Rollout：一条 Prompt 采样 GROUP_SIZE 个回答（Group，不是训练 Batch）
     group_size: int = 4
     max_new_tokens: int = 256
     temperature: float = 1.0
@@ -48,3 +50,23 @@ class GRPOConfig:
     output_dir: str = "outputs"
     use_swanlab: bool = False
     swanlab_project: str = "grpo-minimal-demo"
+
+
+DEBUG_MODEL_NAME = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+
+
+def debug_config() -> GRPOConfig:
+    """本地（Mac / CPU）验证代码能否跑通用的配置。
+
+    默认模型是随机初始化的 tiny Qwen2（约 2.4M 参数），与 Qwen2.5 共用 tokenizer 和
+    chat template，走的代码路径与正式模型完全一致；但它答不对题，reward 恒为 0。
+    """
+    return GRPOConfig(
+        model_name=DEBUG_MODEL_NAME,
+        max_new_tokens=32,
+        max_steps=3,
+        eval_size=3,
+        eval_max_new_tokens=32,
+        gradient_checkpointing=False,
+        output_dir="outputs_debug",
+    )

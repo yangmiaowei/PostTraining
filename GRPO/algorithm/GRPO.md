@@ -1378,3 +1378,172 @@ logits.shape = [1, 8, 1000]
 | 第 0 维 | Batch Size = 1         |
 | 第 1 维 | Sequence Length = 8    |
 | 第 2 维 | Vocabulary Size = 1000 |
+
+
+
+
+
+
+
+
+
+"""
+首次启动时会自动下载 `openai/gsm8k`，并使用本地 Hugging Face 缓存。
+
+原始 GSM8K：
+{    "question": "...",    "answer": "推理过程...\n#### 72"}
+
+
+
+不同训练方法需要不同的数据组织形式。
+方法  需要的数据结构 GSM8K 转换方式
+SFT Prompt + Completion Question + Answer
+DPO Prompt + Chosen + Rejected  构造回答偏好对
+PPO Prompt + Reward Question + 模型生成回答 + Reward
+GRPO    Prompt + Group Responses + Rewards  Question + 多次采样 + 奖励
+RLVR    Prompt + Verifiable Reward  Question + 答案验证器
+
+例如，SFT 可以这样转换：
+def process_sft(sample):    return {        "prompt": sample["question"],        "completion": sample["answer"]    }sft_dataset = train_dataset.map(process_sft)print(sft_dataset[0])
+
+
+
+GRPO 则不需要把原始答案直接作为模型的监督 Completion，而是将问题作为 Prompt：
+def process_grpo(sample):    return {        "prompt": sample["question"]    }grpo_dataset = train_dataset.map(process_grpo)
+
+
+
+之后由模型针对每个 Prompt 生成多条回答，再由 Reward Function 进行评分。
+"""
+
+from datasets import load_dataset
+
+1. Load
+
+dataset = load_dataset("openai/gsm8k", "main")
+
+2. Split
+
+print("=== Dataset Overview ===")
+
+查看有哪些 Split
+
+print(dataset.keys())
+
+查看每个 Split 的样本数量
+
+for split, ds in dataset.items():
+    print(split, len(ds))
+
+3. Features
+
+train = dataset["train"]
+print("\n=== Features ===")
+
+查看基本信息
+
+print(train)
+
+查看每个字段的数据类型
+
+print(train.features)
+
+查看字段名称
+
+print(train.column_names)
+
+4. Sample
+
+print("\n=== Sample ===")
+
+查看第一条数据
+
+sample = train[0]
+print(sample)
+
+查看前 10 条
+
+print(train.select(range(10)))
+
+5. Extract final answer
+
+answer = sample["answer"]
+reasoning, final_answer = answer.rsplit("####", 1)
+
+print("\n=== Parsed Answer ===")
+print("Reasoning:", reasoning.strip())
+print("Final Answer:", final_answer.strip())
+
+6. Dataset statistics
+
+print("\n=== Statistics ===")
+print("Rows:", train.num_rows)
+print("Columns:", train.num_columns)
+
+7. 转成 Pandas DataFrame
+
+df = train.to_pandas()
+
+print(df.head())
+print(df.info())
+
+
+
+
+
+"""Log Probability：计算 Completion 中每个 token 的 log π(y_t | x, y_<t)。
+
+Old / Current / Reference 三种 log prob 都由这一个函数算出，区别只在于：
+
+- Old       ：更新前、Adapter 开启、no_grad
+- Current   ：训练时、Adapter 开启、保留计算图
+- Reference ：Adapter 关闭、no_grad（见 model.get_reference_log_probs）
+  """
+
+import torch
+from transformers import PreTrainedModel
+
+
+def compute_log_probs(
+    model: PreTrainedModel,
+    sequence_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    prompt_len: int,
+    requires_grad: bool = False,
+) -> torch.Tensor:
+    """
+    sequence_ids: 模型不能直接处理字符串，需要先通过 Tokenizer 将文本转换为 Token ID。
+    模型生成多个回答，这些回答就叫 Completions。
+    
+
+​    logits[:, t] 预测的是 token[t + 1]，所以第一个 completion token（位置 P）
+​    由 logits[:, P - 1] 预测，最后一个 logits 没有对应的目标 token：
+
+​        tokens : x_0 ... x_{P-1} | y_0     y_1  ...  y_{L-1}
+​        logits :         l_{P-1} | l_P ... l_{P+L-2}  (l_{P+L-1} 丢弃)
+​    
+​    Logits 是模型对每个位置的下一个 Token 的原始预测分数。
+​    sequence_ids.shape = [1, 8]
+​    logits.shape = [1, 8, vocab_size]
+​    输入有 8 个 Token，模型会在每个位置产生一个长度为 vocab_size 的预测向量
+​    Logit 是原始分数，可以为负，通过 Softmax 才能将这些分数转换为概率
+​    
+​    返回 [G, L]，与 completion token 一一对齐（L = 序列长度 - prompt_len）。
+​    """
+​    with torch.set_grad_enabled(requires_grad):
+​        logits = model(
+​            input_ids=sequence_ids,
+​            attention_mask=attention_mask,
+​            use_cache=False,
+​        ).logits  # 调用模型进行前向传播，得到模型输出对象，从输出对象中取出 logits（三维 Tensor）。
+
+只取预测 completion 的那段 logits，避免对 prompt 部分做 vocab 级 log_softmax  处理 Prompt 和 Response 的边界，只保留 Response Token 的 Log Probability。
+
+​        logits = logits[:, prompt_len - 1 : -1, :].float()  # 不取最后一个 Logits？最后一个 Logits 预测的是 Completion 之后的下一个 Token，而我们只需要计算已经生成的 Completion。
+​        target_ids = sequence_ids[:, prompt_len:]  # 获取 Completion 的 Token ID，logits 和 target_ids 一一对应
+
+​        log_probs = torch.log_softmax(logits, dim=-1)  # 将模型的原始 Logits 转换为 Log Probability，可以直接得到每个 Token 的 Log Probability。在最后一个维度上计算，也就是 Vocabulary 维度
+​        token_log_probs = log_probs.gather(  # 取出目标 Token 的 Log Probability
+​            dim=-1, index=target_ids.unsqueeze(-1)  # 每个位置都有 1000 个 Token 的概率。但是我们真正想要的是：模型实际生成的那个 Token 的概率，而不是整个词表的概率分布。
+​        ).squeeze(-1)
+​    return token_log_probs

@@ -131,12 +131,17 @@ def run_train_step_check(model, tokenizer, train_dataset, config: GRPOConfig) ->
     trainer.compute_reward = lambda completion, ground_truth: float(next(calls) % 2)
     try:
         optimizer = torch.optim.AdamW(get_trainable_parameters(model), lr=config.learning_rate)
-        metrics = trainer.train_step(model, tokenizer, optimizer, train_dataset[1], config)
+        metrics, rollout = trainer.train_step(
+            model, tokenizer, optimizer, train_dataset[1], config
+        )
     finally:
         trainer.compute_reward = original_reward
 
-    print(f"7. train_step metrics: { {k: v for k, v in metrics.items() if k != 'rewards'} }")
+    print(f"7. train_step metrics: {metrics}")
     assert not metrics["skipped"] and torch.isfinite(torch.tensor(metrics["loss"]))
+    assert metrics["grad_finite"] and metrics["grad_nonzero_frac"] > 0
+    assert metrics["param_update_norm"] > 0
+    assert len(rollout["samples"]) == config.group_size
     print("[OK] full train_step passed")
 
 
