@@ -262,14 +262,15 @@ tail -f train.log
 | `--dataset-name` | `GRPO/data/gsm8k` | 本地 parquet 目录或 HF 数据集名 |
 | `--max-steps` | 300 | 训练步数，每步 1 条 Prompt |
 | `--group-size` | 4 | 每条 Prompt 的采样数 G |
-| `--max-new-tokens` | 256 | Rollout 最大生成长度 |
-| `--learning-rate` | 1e-5 | 对 LoRA 偏小，见第 7 章 |
+| `--max-new-tokens` | 512 | Rollout 最大生成长度；Qwen2.5-1.5B 的解题过程常超过 256 |
+| `--eval-max-new-tokens` | 512 | 评估时的最大生成长度 |
+| `--learning-rate` | 1e-5 | 实测单次更新后 KL 约 1e-3，暂不需要调大，见第 7 章 |
 | `--beta` | 0.01 | KL 系数 |
 | `--eval-size` | 100 | 固定取 test 前 N 题 |
 | `--output-dir` | `outputs` | |
 | `--use-swanlab` | 关 | 同时把数值指标记录到 SwanLab |
 
-`config.py` 中其余值：`temperature=1.0`、`top_p=1.0`、`epsilon=0.2`、`adv_eps=1e-4`、`max_grad_norm=1.0`、`lora_r=8`、`lora_alpha=16`、`lora_dropout=0`、LoRA 作用于全部 7 个线性层、`eval_max_new_tokens=256`、`seed=42`。
+`config.py` 中其余值：`temperature=1.0`、`top_p=1.0`、`epsilon=0.2`、`adv_eps=1e-4`、`max_grad_norm=1.0`、`lora_r=8`、`lora_alpha=16`、`lora_dropout=0`、LoRA 作用于全部 7 个线性层、`seed=42`。
 
 ### 5.5 使用训练后的模型
 
@@ -361,7 +362,7 @@ step   13 | r=[1.0, 1.0, 1.0, 1.0] μ=1.00 σ=0.00 A=[0.0, 0.0, 0.0, 0.0] | len=
   "skipped": false,
   "samples": [
     {"predicted": "18", "reward": 1.0, "advantage": 0.5773, "length": 172, "completion": "Janet's ducks lay 16 eggs ... \\boxed{18}"},
-    {"predicted": null, "reward": 0.0, "advantage": -1.7317, "length": 256, "completion": "..."}
+    {"predicted": null, "reward": 0.0, "advantage": -1.7317, "length": 512, "completion": "..."}
   ]
 }
 ```
@@ -468,28 +469,38 @@ jq -s '[.[] | select(.predicted==null)] | length' outputs/eval_before.jsonl
 
 ## 8. 资源与时间估算
 
-以下是根据模型结构估算，未实测；以 5.3 中 10 步试跑的结果为准。
+**实测**（AutoDL RTX 4080 32GB、bf16、G=4、生成上限 256 token，10 步试跑）：
 
-**显存**（Qwen2.5-1.5B、bf16、G=4、生成 256 token）：
+| 项目 | 实测值 |
+| --- | --- |
+| 显存占用（`nvidia-smi` 快照） | 约 7.8 GB |
+| 每个训练步 | 约 10 秒（跳过的步也约 10 秒，时间主要花在生成） |
+| 每道评估题 | 约 10 秒 |
+| 训练前 Accuracy（10 题） | 10%，平均回答长度 254.1，几乎全部被 256 截断 |
+| 单次更新后的 KL | 约 1e-3（学习率 1e-5 下策略已有明显变化） |
+
+据此把生成上限改为 512。下面的数值是在此基础上的估算：
+
+**显存**（Qwen2.5-1.5B、bf16、G=4、生成 512 token）：
 
 | 部分 | 估算 |
 | --- | --- |
 | Base Model 权重 | 约 3.1 GB |
 | LoRA 参数 + AdamW 状态（约 920 万参数） | 约 0.15 GB |
-| 训练时的 logits / log_softmax / 梯度（词表约 15 万） | 约 2～3 GB |
-| 其他激活（gradient checkpointing）与 KV cache | 约 1 GB |
-| **峰值** | **约 8～10 GB** |
+| 训练时的 logits / log_softmax / 梯度（词表约 15 万） | 约 4～6 GB |
+| 其他激活（gradient checkpointing）与 KV cache | 约 1～2 GB |
+| **峰值** | **约 10～14 GB** |
 
 推荐 24GB、支持 bf16 的卡（RTX 4090、A10、L4、3090、A100）。16GB 可以跑但余量小。T4、V100 不支持 bf16，会退回 fp32，显存约翻倍。
 
-**时间**（A10 / 4090 / A100 量级）：
+**时间**（RTX 4080 / 4090 / A10 量级，生成 512 token）：
 
 | 阶段 | 估算 |
 | --- | --- |
-| 每个训练步 | 约 8～12 秒（主要是逐 token 生成） |
-| 300 步 | 约 40～60 分钟 |
-| 一次评估（100 题，逐题 greedy） | 约 10～15 分钟 |
-| **合计** | **约 1～1.5 小时** |
+| 每个训练步 | 约 12～20 秒（主要是逐 token 生成，取决于回答实际长度） |
+| 300 步 | 约 1～1.5 小时 |
+| 一次评估（100 题，逐题 greedy） | 约 20～25 分钟 |
+| **合计** | **约 2～2.5 小时** |
 
 G 从 4 增加到 8 时，8 个回答是一起生成的，时间约增加 20～40%。
 

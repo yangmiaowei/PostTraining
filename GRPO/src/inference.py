@@ -22,7 +22,7 @@ def main() -> None:
     parser.add_argument("--adapter-dir", default="outputs/lora_adapter")
     parser.add_argument("--question")
     parser.add_argument("--eval-size", type=int)
-    parser.add_argument("--max-new-tokens", type=int, default=256)
+    parser.add_argument("--max-new-tokens", type=int, default=512)
     parser.add_argument("--merge-to")
     args = parser.parse_args()
 

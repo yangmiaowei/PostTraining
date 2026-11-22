@@ -17,7 +17,7 @@ def generate_answer(
     model: PreTrainedModel,
     tokenizer: PreTrainedTokenizerBase,
     prompt: str,
-    max_new_tokens: int = 256,
+    max_new_tokens: int = 512,
 ) -> tuple[str, int]:
     """Greedy 生成一个回答，返回 (completion 文本, 生成 token 数)。"""
     device = next(model.parameters()).device
@@ -40,7 +40,7 @@ def evaluate(
     model: PreTrainedModel,
     tokenizer: PreTrainedTokenizerBase,
     test_dataset: datasets.Dataset,
-    max_new_tokens: int = 256,
+    max_new_tokens: int = 512,
 ) -> tuple[dict, list[dict]]:
     """返回 (汇总指标, 逐题结果)。"""
     model.eval()

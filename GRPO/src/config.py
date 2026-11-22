@@ -17,7 +17,7 @@ class GRPOConfig:
 
     # Rollout：一条 Prompt 采样 GROUP_SIZE 个回答（Group，不是训练 Batch）
     group_size: int = 4
-    max_new_tokens: int = 256
+    max_new_tokens: int = 512
     temperature: float = 1.0
     top_p: float = 1.0
 
@@ -46,7 +46,7 @@ class GRPOConfig:
 
     # 评估
     eval_size: int = 100
-    eval_max_new_tokens: int = 256
+    eval_max_new_tokens: int = 512
 
     # 输出与日志
     output_dir: str = "outputs"

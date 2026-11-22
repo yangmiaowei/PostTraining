@@ -32,6 +32,7 @@ def parse_args() -> GRPOConfig:
     parser.add_argument("--max-steps", type=int)
     parser.add_argument("--group-size", type=int)
     parser.add_argument("--max-new-tokens", type=int)
+    parser.add_argument("--eval-max-new-tokens", type=int)
     parser.add_argument("--learning-rate", type=float)
     parser.add_argument("--beta", type=float)
     parser.add_argument("--eval-size", type=int)
