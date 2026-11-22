@@ -27,7 +27,8 @@ def parse_args() -> GRPOConfig:
     parser.add_argument(
         "--debug", action="store_true", help="使用 config.debug_config() 在本地小规模验证"
     )
-    parser.add_argument("--model-name")
+    parser.add_argument("--model-name", help="HF 模型名或本地模型目录")
+    parser.add_argument("--dataset-name", help="本地 parquet 目录或 HF 数据集名（openai/gsm8k）")
     parser.add_argument("--max-steps", type=int)
     parser.add_argument("--group-size", type=int)
     parser.add_argument("--max-new-tokens", type=int)

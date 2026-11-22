@@ -7,6 +7,7 @@
 | 目录 / 文件 | 内容 |
 | --- | --- |
 | `src/` | **最小 GRPO 实现**（PyTorch + Transformers + PEFT，单条 Prompt、单 GPU、无通信） |
+| `data/gsm8k/` | GSM8K 的 train / test parquet（来自 `openai/gsm8k`，MIT 许可），训练时默认读取 |
 | `docs/minimal_grpo_design.md` | `src/` 的设计与使用文档：算法流程、代码结构、实现细节、日志字段、训练诊断、资源估算 |
 | `algorithm/` | GRPO 论文与原理资料 |
 | `references/` | 参考实现：`tiny-grpo`、`grpo_reproduce`、`grpo`（PyTRIO 脚本） |

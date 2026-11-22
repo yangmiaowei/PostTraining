@@ -1,6 +1,7 @@
 """GRPO Demo 的全部超参数。只放配置，不放任何算法实现。"""
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass
@@ -8,8 +9,9 @@ class GRPOConfig:
     # 模型
     model_name: str = "Qwen/Qwen2.5-1.5B-Instruct"
 
-    # 数据集
-    dataset_name: str = "openai/gsm8k"
+    # 数据集：默认读取仓库内的 GRPO/data/gsm8k/{train,test}.parquet；
+    # 设为 "openai/gsm8k" 则从 HF Hub 下载（此时 dataset_config 生效）
+    dataset_name: str = str(Path(__file__).resolve().parent.parent / "data" / "gsm8k")
     dataset_config: str = "main"
     seed: int = 42
 

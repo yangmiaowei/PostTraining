@@ -47,7 +47,7 @@ Prompt: Janet's ducks lay 16 eggs per day ...      Ground Truth: 18
 | 框架 | PyTorch、Transformers、PEFT（LoRA） |
 | 正式模型 | `Qwen/Qwen2.5-1.5B-Instruct` |
 | 本地调试模型 | `trl-internal-testing/tiny-Qwen2ForCausalLM-2.5`（随机初始化，约 2.4M 参数） |
-| 数据集 | `openai/gsm8k`（`main`），train 7473 条、test 1319 条 |
+| 数据集 | GSM8K（`openai/gsm8k` 的 `main`），train 7473 条、test 1319 条；已随仓库放在 `GRPO/data/gsm8k/`，无需下载 |
 | 奖励 | 规则奖励（RLVR）：`\boxed{}` 抽取 + 数值比较，Math-Verify 兜底 |
 | 采样 | `model.generate()` |
 | 日志 | JSONL 文件 + 终端；SwanLab 可选 |
@@ -206,11 +206,22 @@ LoRA 的 B 矩阵初始化为 0，因此训练开始时 Policy 与 Reference 完
 cd GRPO/src
 pip install -r requirements.txt          # torch transformers peft datasets math-verify tqdm (swanlab 可选)
 
-# 服务器连不上 HuggingFace 时
+# 国内服务器（如 AutoDL）
+export HF_HOME=/root/autodl-tmp/hf_cache    # 缓存放数据盘，系统盘通常只有 30GB
 export HF_ENDPOINT=https://hf-mirror.com
+export HF_HUB_DISABLE_XET=1                 # 大文件默认走 Xet 后端，经镜像访问会 401，改用普通 HTTP
 ```
 
-第一次运行会自动下载模型和 GSM8K 数据集。
+第一次运行会自动下载模型。GSM8K 默认读取仓库内的 `GRPO/data/gsm8k/{train,test}.parquet`，不需要联网；
+需要从 HF Hub 下载时加 `--dataset-name openai/gsm8k`。
+
+如果模型仍然下载失败，可以从 ModelScope 下载到本地目录，再用 `--model-name` 指向该目录：
+
+```bash
+pip install modelscope
+modelscope download --model Qwen/Qwen2.5-1.5B-Instruct --local_dir /root/autodl-tmp/models/Qwen2.5-1.5B-Instruct
+python main.py --model-name /root/autodl-tmp/models/Qwen2.5-1.5B-Instruct
+```
 
 ### 5.2 本地（Mac / CPU）：验证代码能跑通
 
@@ -247,7 +258,8 @@ tail -f train.log
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--debug` | 关 | 改用 `debug_config()` 作为基础配置 |
-| `--model-name` | `Qwen/Qwen2.5-1.5B-Instruct` | |
+| `--model-name` | `Qwen/Qwen2.5-1.5B-Instruct` | HF 模型名或本地模型目录 |
+| `--dataset-name` | `GRPO/data/gsm8k` | 本地 parquet 目录或 HF 数据集名 |
 | `--max-steps` | 300 | 训练步数，每步 1 条 Prompt |
 | `--group-size` | 4 | 每条 Prompt 的采样数 G |
 | `--max-new-tokens` | 256 | Rollout 最大生成长度 |
